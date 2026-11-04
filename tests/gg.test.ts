@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ const GG = join(ROOT, 'gg');
 const CHECKS = join(ROOT, 'checks');
 const STRIPE_SECRET = ['sk', 'live', '4eC39HqLyjWDarjtT1zdp7dc'].join('_');
 const repos: string[] = [];
+// Staged reviews pool their index snapshots under the user cache; keep them out of the real one.
+const CACHE = mkdtempSync(join(tmpdir(), 'gg-cache-'));
 
 interface Result {
   status: number | null;
@@ -43,6 +45,7 @@ function testEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     GIT_COMMITTER_NAME: 'gg test',
     GIT_COMMITTER_EMAIL: 'gg@example.test',
     NO_COLOR: '1',
+    XDG_CACHE_HOME: CACHE,
     GG_NO_UPDATE_CHECK: '1',
     ...extra,
   };
@@ -145,6 +148,7 @@ function caseCollidingRepo(): string {
 afterEach(() => {
   for (const repo of repos.splice(0)) rmSync(repo, { recursive: true, force: true });
 });
+afterAll(() => rmSync(CACHE, { recursive: true, force: true }));
 
 describe('advisory and repository safety contracts', () => {
   test('advisory review reports a finding but exits zero', () => {
@@ -1217,7 +1221,7 @@ describe('CLI reliability', () => {
     const pid = readFileSync(pidFile, 'utf8').trim();
     expect(run('ps', ['-p', pid, '-o', 'stat=']).stdout.trim().replace(/^Z.*$/, '')).toBe('');
   });
-  test('SIGINT stops child work and cleans the staged snapshot', async () => {
+  test('SIGINT stops child work and releases the staged snapshot', async () => {
     const repo = newRepo(); write(repo, 'a.x', 'base'); commit(repo); write(repo, 'a.x', 'staged'); git(repo, 'add', '.');
     const cli = isolatedGg({ 'slow.sh': '#!/bin/bash\n# gg-globs: *\nprintf "%s\\n" "$GG_ROOT" > "$ROOT_FILE"\nsleep 30 &\necho $! > "$PID_FILE"\nwait\n' });
     const pidFile=join(repo,'pid'), rootFile=join(repo,'root');
@@ -1234,6 +1238,32 @@ describe('CLI reliability', () => {
 });
 
 describe('CLI presentation and snapshot boundaries', () => {
+  test('a reused staged snapshot holds exactly the current index and rewrites only changed bytes', () => {
+    const repo=newRepo(); const cache=mkdtempSync(join(tmpdir(),'gg-pool-')); repos.push(cache);
+    write(repo,'a.x','base'); write(repo,'keep.x','keep'); write(repo,'gone.x','gone'); write(repo,'Case.x','case'); commit(repo);
+    write(repo,'a.x','one'); git(repo,'add','a.x');
+    // Reports every file the snapshot holds, then leaves debris a later review must not see.
+    const cli=isolatedGg({'tree.sh':'#!/bin/bash\n# gg-globs: *\nfind . -path ./.git -prune -o -type f -print | sed "s|^\\./||" | LC_ALL=C sort | while IFS= read -r f; do printf "%s: %s\\n" "$f" "$(cat "$f")"; done\ntouch debris.x\n'});
+    const review=()=>{
+      const r=run(cli,['--staged','--json'],{cwd:repo,env:testEnv({XDG_CACHE_HOME:cache})});
+      expect(r.status,r.stderr).toBe(0);
+      return JSON.parse(r.stdout).checks[0].findings;
+    };
+    expect(review()).toEqual(['Case.x: case','a.x: one','gone.x: gone','keep.x: keep']);
+    const pool=join(cache,'gg/snapshots.noindex'); const [key]=readdirSync(pool);
+    const pooled=()=>readdirSync(join(pool,key)).map(name=>join(pool,key,name));
+    expect(pooled()).toHaveLength(1);
+    const old=new Date('2001-01-01T00:00:00Z');
+    utimesSync(join(pooled()[0],'keep.x'),old,old);
+    write(repo,'a.x','two'); write(repo,'new.x','new');
+    expect(git(repo,'rm','-q','gone.x').status).toBe(0);
+    expect(git(repo,'mv','Case.x','case.x').status).toBe(0);
+    expect(git(repo,'add','a.x','new.x').status).toBe(0);
+    expect(review()).toEqual(['a.x: two','case.x: case','keep.x: keep','new.x: new']);
+    expect(pooled()).toHaveLength(1);
+    // Unchanged bytes were reconciled in place, not written again.
+    expect(statSync(join(pooled()[0],'keep.x')).mtime).toEqual(old);
+  });
   test('staged bytes ignore checkout filters and snapshot failures stay structured', () => {
     const repo=newRepo(); write(repo,'a.x','base'); write(repo,'.gitattributes','*.x filter=poison'); commit(repo);
     git(repo,'config','filter.poison.smudge','printf changed');

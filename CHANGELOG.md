@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 - `anti-slop` review check: runs the generic [dmmulroy/anti-slop](https://github.com/dmmulroy/anti-slop) Oxlint rules over changed `*.ts`/`*.tsx`/`*.js`/`*.jsx`/`*.mjs`/`*.cjs` files to surface low-evidence patterns (unparsed `unknown`/`object` inputs, chained or undocumented type assertions, `unknown`-valued dictionaries, module mocks). The rule set is fixed and the repository's own Oxlint config is ignored (`--config` + `--disable-nested-config` + `--allow all`, builtin plugins off), so the verdict is repo-independent per ADR-008/ADR-009 (ADR-011). The rules are vendored under `checks/anti-slop/plugin`; their one runtime dependency (`@oxlint/plugins`) is installed lazily inside gg's own checkout on first JS/TS review and the check skips cleanly (exit 2) when `npm` is unavailable. The Effect rule group is intentionally excluded. Oxlint is pinned via `ANTI_SLOP_OXLINT_VERSION` (default `1.78.0`).
 
+### Changed
+- Staged reviews reuse a pooled snapshot per repository instead of checking out the whole index into a fresh temporary directory each time. Only files whose indexed bytes changed are rewritten, so a pre-commit review no longer creates and deletes every tracked file (332,721 filesystem events measured for one review of a 44,807-file repository), which fseventsd and Spotlight had to process on every commit (ADR-014).
+
 ## [3.0.3]
 
 ### Fixed

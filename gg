@@ -213,11 +213,63 @@ render_check() {
   fi
 }
 
+# A staged review needs the whole index on disk. A fresh checkout per review
+# created and deleted every tracked file, and fseventsd and Spotlight replayed
+# each one (44,807 files per review in one monorepo). Reviews of a repository
+# instead reuse pooled snapshots that snapshot.sh reconciles, so only bytes that
+# changed since the previous review are written.
+SNAPSHOT_POOL_SIZE=2 # ponytail: per-repository cap; a run beyond it builds and discards its own
+SNAPSHOT_IDLE_DAYS=7
+
+snapshot_pool() {
+  local common
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  # `.noindex` keeps Spotlight out of the pool on macOS.
+  printf '%s/gg/snapshots.noindex/%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}" "$(printf '%s' "$common" | git hash-object --stdin)"
+}
+
+# Prints a snapshot path this process owns. rename(2) is atomic, so exactly one
+# claimant wins each pooled snapshot. A dead run's snapshot is as reusable as an
+# idle one because snapshot.sh reconciles from any prior state.
+claim_snapshot() {
+  local pool=$1 own="$1/run.$$" candidate pid
+  mkdir -p "$pool" || return 1
+  if [[ ! -e "$own" ]]; then
+    for candidate in "$pool"/ready.* "$pool"/run.*; do
+      [[ -d "$candidate" ]] || continue
+      if [[ "$candidate" == "$pool"/run.* ]]; then
+        pid=${candidate##*/run.}
+        if [[ ! "$pid" =~ ^[0-9]+$ ]] || kill -0 "$pid" 2>/dev/null; then continue; fi
+      fi
+      mv "$candidate" "$own" 2>/dev/null && break
+    done
+  fi
+  if [[ -d "$own" ]]; then touch "$own"; fi
+  printf '%s\n' "$own"
+}
+
+release_snapshot() {
+  local pool=$1 own=$2 candidate ready=0
+  if [[ -d "$own" ]]; then
+    for candidate in "$pool"/ready.*; do [[ -d "$candidate" ]] && ready=$((ready + 1)); done
+    candidate="$pool/ready.$$.$RANDOM"
+    if [[ $ready -ge $SNAPSHOT_POOL_SIZE || -e "$candidate" ]] || ! { touch "$own" && mv "$own" "$candidate"; }; then
+      rm -rf "$own"
+    fi
+  fi
+  # Claim before deleting, so a concurrent review never claims a half-deleted snapshot.
+  while IFS= read -r candidate; do
+    own="${candidate%/*}/evict.$$.$RANDOM"
+    if mv "$candidate" "$own" 2>/dev/null; then rm -rf "$own"; fi
+  done < <(find "${pool%/*}" -mindepth 2 -maxdepth 2 \( -name 'ready.*' -o -name 'run.*' -o -name 'evict.*' \) \
+    -mtime +"$SNAPSHOT_IDLE_DAYS" 2>/dev/null)
+}
+
 run_checks() {
   local guard=$1 check name files output status line_count check_root
   local findings=0 ran_checks=0 skipped=0 not_applicable=0 errors=0 blocked=0 runner_pid=""
   local -a checks=()
-  local scratch timeout_bin snapshot_failure="" unheld
+  local scratch timeout_bin snapshot_failure="" unheld pool="" snapshot_tree=""
   local GG_BASE=$GG_BASE
   if [[ "$GG_MODE" == staged ]]; then GG_BASE=$(git rev-parse --verify HEAD 2>/dev/null || true); fi
   scratch=$(mktemp -d) || return 1
@@ -226,6 +278,7 @@ run_checks() {
       kill -TERM "$runner_pid" 2>/dev/null || true
       wait "$runner_pid" 2>/dev/null || true
     fi
+    if [[ -n "$pool" ]]; then release_snapshot "$pool" "$snapshot_tree" || true; fi
     rm -rf "$scratch"
   }
   trap cleanup EXIT
@@ -244,12 +297,14 @@ run_checks() {
   : >"$scratch/unheld"
   if [[ "$GG_MODE" == staged && -n "$timeout_bin" ]]; then
     local snapshot_status=0
-    "$timeout_bin" --kill-after=2 "$GG_TIMEOUT" "${BASH:-bash}" "$GG_SELF_DIR/snapshot.sh" "$GG_ROOT" "$scratch/tree" >"$scratch/unheld" 2>"$scratch/snapshot-error" &
+    snapshot_tree="$scratch/tree"
+    if pool=$(snapshot_pool) && snapshot_tree=$(claim_snapshot "$pool"); then :; else pool=""; snapshot_tree="$scratch/tree"; fi
+    "$timeout_bin" --kill-after=2 "$GG_TIMEOUT" "${BASH:-bash}" "$GG_SELF_DIR/snapshot.sh" "$GG_ROOT" "$snapshot_tree" >"$scratch/unheld" 2>"$scratch/snapshot-error" &
     runner_pid=$!
     wait "$runner_pid" || snapshot_status=$?
     runner_pid=""
     if [[ $snapshot_status -eq 0 ]]; then
-      check_root="$scratch/tree"
+      check_root="$snapshot_tree"
     else
       check_root=""
       if [[ $snapshot_status -eq 124 || $snapshot_status -eq 137 ]]; then

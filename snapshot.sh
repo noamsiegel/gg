@@ -6,22 +6,65 @@ isolated_git=(env)
 while IFS= read -r name; do isolated_git+=(-u "$name"); done \
   < <(git -C "$source_root" rev-parse --local-env-vars)
 isolated_git+=(git)
-# Shared objects are read-only; the snapshot owns its index and configuration.
-"${isolated_git[@]}" clone --quiet --shared --no-checkout -- "$source_root" "$snapshot"
+# The caller owns $snapshot exclusively and may hand it to a later review, so
+# this script reconciles whatever an earlier run left there. Naming the Git
+# directory explicitly keeps `git clean` from ever reaching an enclosing repository.
+snapshot_git=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${isolated_git[@]}"
+  --git-dir="$snapshot/.git" --work-tree="$snapshot" -c core.autocrlf=false -c core.quotePath=false)
+if [[ ! -f "$snapshot/.git/gg-snapshot" ]]; then
+  rm -rf "$snapshot"
+  # Shared objects are read-only; the snapshot owns its index and configuration.
+  "${isolated_git[@]}" clone --quiet --shared --no-checkout -- "$source_root" "$snapshot"
+  # Higher-precedence attributes prevent checkout filters from changing indexed bytes.
+  mkdir -p "$snapshot/.git/info"
+  printf '%s\n' '* -text -eol -filter -ident -working-tree-encoding' >"$snapshot/.git/info/attributes"
+  "${snapshot_git[@]}" config core.logAllRefUpdates false
+  # Cloned refs would go stale or dangle once the source moves or prunes them.
+  "${snapshot_git[@]}" for-each-ref --format='delete %(refname)' | "${snapshot_git[@]}" update-ref --no-deref --stdin
+  : >"$snapshot/.git/gg-snapshot"
+fi
+# A run killed mid-update can leave Git's lock behind; nothing else writes here.
+rm -f "$snapshot/.git/index.lock"
+# Staged checks compare against HEAD, so it follows the source's commit.
+if head=$(git -C "$source_root" rev-parse -q --verify 'HEAD^{commit}'); then
+  "${snapshot_git[@]}" update-ref --no-deref HEAD "$head"
+else
+  "${snapshot_git[@]}" symbolic-ref HEAD refs/heads/gg-unborn
+fi
 # Preserve the caller's selected index only while reading source entries.
-git -C "$source_root" ls-files --stage -z | "${isolated_git[@]}" -C "$snapshot" update-index -z --index-info
-# Higher-precedence attributes prevent checkout filters from changing indexed bytes.
-mkdir -p "$snapshot/.git/info"
-printf '%s\n' '* -text -eol -filter -ident -working-tree-encoding' >"$snapshot/.git/info/attributes"
-snapshot_git=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${isolated_git[@]}" -C "$snapshot" -c core.autocrlf=false)
-# A filesystem can hold fewer names than an index: on case-insensitive APFS,
-# `LOA.pdf` and `loa.pdf` are one file. Without --force the first such pair
-# aborts the whole checkout; with it, each shared name holds exactly one
-# entry's bytes. Real write failures still exit nonzero.
-"${snapshot_git[@]}" checkout-index --all --force --ignore-skip-worktree-bits
+"${snapshot_git[@]}" read-tree --empty
+git -C "$source_root" ls-files --stage -z | "${snapshot_git[@]}" update-index -z --index-info
+# Paths the index dropped, and anything an earlier review's checks wrote, are untracked now.
+"${snapshot_git[@]}" clean -ffdxq
+if [[ -n "$("${snapshot_git[@]}" ls-files --unmerged)" ]]; then
+  # Unmerged entries have no single checkout; drop bytes an earlier run left at
+  # those paths, then take the full checkout that skips them.
+  "${snapshot_git[@]}" ls-files --unmerged -z | while IFS= read -r -d '' entry; do
+    rm -rf -- "${snapshot:?}/${entry#*$'\t'}"
+  done
+  "${snapshot_git[@]}" checkout-index --all --force --ignore-skip-worktree-bits
+else
+  # On a case-folding filesystem a case-only rename leaves the old spelling,
+  # which `git clean` sees as the new entry. Unlink every path this snapshot's
+  # previous review held and the index dropped, so the new spelling is written.
+  tree=$("${snapshot_git[@]}" write-tree)
+  if previous=$(cat "$snapshot/.git/gg-tree" 2>/dev/null) && "${snapshot_git[@]}" cat-file -e "$previous^{tree}" 2>/dev/null; then
+    "${snapshot_git[@]}" diff-tree -r --name-only --diff-filter=D -z "$previous" "$tree" | while IFS= read -r -d '' path; do
+      rm -rf -- "${snapshot:?}/$path"
+      while [[ "$path" == */* ]] && path=${path%/*} && rmdir -- "$snapshot/$path" 2>/dev/null; do :; done
+    done
+  fi
+  # Reloaded entries carry no stat data, so this compares every file's content;
+  # only entries whose bytes differ are written. A filesystem can hold fewer
+  # names than an index: on case-insensitive APFS, `LOA.pdf` and `loa.pdf` are
+  # one file. --force writes each listed name, so a shared name holds exactly
+  # one entry's bytes. Real write failures still exit nonzero.
+  "${snapshot_git[@]}" update-index -q --refresh >/dev/null
+  "${snapshot_git[@]}" diff-files --name-only -z | "${snapshot_git[@]}" checkout-index --force -z --stdin
+  printf '%s\n' "$tree" >"$snapshot/.git/gg-tree"
+fi
 # The filesystem, not a reimplementation of its case or Unicode folding, decides
-# which entries it could not hold. Checkout-index leaves no stat data, so the
-# refresh compares every entry's content; whatever still differs is printed
-# for the core, which refuses to review those paths from this snapshot.
+# which entries it could not hold. Whatever still differs after the refresh is
+# printed for the core, which refuses to review those paths from this snapshot.
 "${snapshot_git[@]}" update-index -q --refresh >/dev/null
-"${snapshot_git[@]}" -c core.quotePath=false diff-files --name-only
+"${snapshot_git[@]}" diff-files --name-only
