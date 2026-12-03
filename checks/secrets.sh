@@ -137,9 +137,18 @@ if (( status != 0 && status != 1 )) || [[ ! -f "$report" ]]; then
   exit 3
 fi
 
-while IFS= read -r path && IFS= read -r finding; do
+# A file name holding a newline splits its record and the pairs stop lining up.
+# Refuse the verdict rather than drop or misattribute a finding.
+kept="$tmp_dir/kept"
+: >"$kept"
+while IFS= read -r path; do
+  if ! IFS= read -r finding || [[ "$finding" != "$path:"* ]]; then
+    echo "cannot attribute a gitleaks finding to one path; a file name may contain a newline"
+    exit 3
+  fi
   if $scoped && ! grep -Fxq -- "$path" <<<"${GG_FILES:-}"; then continue; fi
-  printf '%s\n' "$finding"
+  printf '%s\n' "$finding" >>"$kept"
 done <"$report"
+cat "$kept"
 
 exit 0

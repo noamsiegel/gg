@@ -647,6 +647,41 @@ describe('blocking guard and secrets regression coverage', () => {
     expect(hoa.stdout).toContain(hoaSecret);
   });
 
+  test.skipIf(!commandExists('gitleaks'))('scoped guard blocks a secret in a file name Git would quote', () => {
+    // Git C-quotes `"` and `\` in plain --name-only output; gitleaks reports the
+    // real name, so a quoted scope entry silently filtered the finding out.
+    const repo = newRepo();
+    write(repo, 'apps/hoa/safe.txt', 'base\n');
+    const base = commit(repo, 'base');
+    expect(git(repo, 'update-ref', 'refs/remotes/origin/main', base).status).toBe(0);
+    const quoted = 'apps/hoa/a"b\\c.ts';
+    write(repo, quoted, `export const token = '${STRIPE_SECRET}';\n`);
+    const head = commit(repo, 'HOA secret in a quoted name');
+
+    const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
+      input: `refs/heads/main ${head} refs/heads/main ${base}\n`,
+    });
+
+    expect(result.status, combined(result)).toBe(1);
+    expect(result.stdout).toContain(`${quoted}:1:`);
+  });
+
+  test.skipIf(!commandExists('gitleaks'))('scoped guard fails closed when a file name contains a newline', () => {
+    const repo = newRepo();
+    write(repo, 'apps/hoa/safe.txt', 'base\n');
+    const base = commit(repo, 'base');
+    expect(git(repo, 'update-ref', 'refs/remotes/origin/main', base).status).toBe(0);
+    write(repo, 'apps/hoa/new\nline.ts', `export const token = '${STRIPE_SECRET}';\n`);
+    const head = commit(repo, 'HOA secret in a newline name');
+
+    const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
+      input: `refs/heads/main ${head} refs/heads/main ${base}\n`,
+    });
+
+    expect(result.status, combined(result)).toBe(1);
+    expect(result.stdout).toContain('secrets\n  (error: cannot attribute a gitleaks finding to one path');
+  });
+
   test.skipIf(!commandExists('gitleaks'))('scoped guard does not rescan unchanged HOA secrets from the remote boundary', () => {
     const repo = newRepo();
     write(repo, 'apps/hoa/published-secret.ts', `export const token = '${STRIPE_SECRET}';\n`);

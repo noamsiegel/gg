@@ -135,37 +135,42 @@ range_args() {
   read -r -a "$1" <<< "$GG_RANGE"
 }
 
+# Git C-quotes names holding `"`, `\` or control characters even with
+# core.quotePath=false. Checks and their tools see the real name, so a quoted
+# GG_FILES entry matched nothing: a scoped publication guard dropped a secret in
+# `apps/hoa/a"b.ts`. NUL-separated output carries every name verbatim; GG_FILES
+# stays newline-separated, so a name holding a newline cannot be expressed.
 collect_files() {
   case "$GG_MODE" in
     branch)
       {
-        git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$GG_BASE...HEAD"
-        git -c core.quotePath=false diff --name-only --diff-filter=ACMR HEAD
-      } | existing_files
+        git diff -z --name-only --diff-filter=ACMR "$GG_BASE...HEAD"
+        git diff -z --name-only --diff-filter=ACMR HEAD
+      } | tr '\0' '\n' | existing_files
       ;;
     staged)
       if [[ ${#GG_PATHS[@]} -gt 0 ]]; then
-        git -C "$GG_INVOKE_DIR" -c core.quotePath=false diff --no-relative \
+        git -C "$GG_INVOKE_DIR" diff -z --no-relative \
           --name-only --cached --diff-filter=ACMR -- "${GG_PATHS[@]}"
       else
-        git -c core.quotePath=false diff --name-only --cached --diff-filter=ACMR
-      fi | existing_files
+        git diff -z --name-only --cached --diff-filter=ACMR
+      fi | tr '\0' '\n' | existing_files
       ;;
     paths)
-      git -C "$GG_INVOKE_DIR" -c core.quotePath=false ls-files \
-        --cached --others --exclude-standard --full-name -- "${GG_PATHS[@]}" | existing_files
+      git -C "$GG_INVOKE_DIR" ls-files -z \
+        --cached --others --exclude-standard --full-name -- "${GG_PATHS[@]}" | tr '\0' '\n' | existing_files
       ;;
     range)
       local -a rargs=()
       range_args rargs
       if [[ ${#GG_PATHS[@]} -gt 0 ]]; then
-        git -C "$GG_INVOKE_DIR" -c core.quotePath=false log --no-relative \
+        git -C "$GG_INVOKE_DIR" log -z --no-relative \
           --name-only --pretty=format: --diff-filter=ACMR \
           "${rargs[@]}" -- "${GG_PATHS[@]}"
       else
-        git -c core.quotePath=false log --name-only --pretty=format: \
+        git log -z --name-only --pretty=format: \
           --diff-filter=ACMR "${rargs[@]}"
-      fi | sed '/^$/d' | sort -u
+      fi | tr '\0' '\n' | sed '/^$/d' | sort -u
       ;;
   esac
 }
