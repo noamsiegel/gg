@@ -40,13 +40,17 @@ snapshot_git=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${isolated_
 if [[ ! -f "$snapshot/.git/gg-snapshot" ]]; then
   rm -rf "$snapshot"
   # Shared objects are read-only; the snapshot owns its index and configuration.
-  "${isolated_git[@]}" clone --quiet --shared --no-checkout -- "$source_root" "$snapshot"
+  # It borrows the source's object store and holds no refs. A clone copied every
+  # source branch, and deleting them in one transaction failed whenever two
+  # branch names differed only by case: both deletions lock one path on a
+  # case-folding filesystem, so every staged review in that repository errored.
+  objects=$(git -C "$source_root" rev-parse --path-format=absolute --git-path objects)
+  env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "${isolated_git[@]}" init --quiet -- "$snapshot"
+  printf '%s\n' "$objects" >"$snapshot/.git/objects/info/alternates"
   # Higher-precedence attributes prevent checkout filters from changing indexed bytes.
   mkdir -p "$snapshot/.git/info"
   printf '%s\n' '* -text -eol -filter -ident -working-tree-encoding' >"$snapshot/.git/info/attributes"
   "${snapshot_git[@]}" config core.logAllRefUpdates false
-  # Cloned refs would go stale or dangle once the source moves or prunes them.
-  "${snapshot_git[@]}" for-each-ref --format='delete %(refname)' | "${snapshot_git[@]}" update-ref --no-deref --stdin
   : >"$snapshot/.git/gg-snapshot"
 fi
 # A run killed mid-update can leave Git's lock behind; nothing else writes here.

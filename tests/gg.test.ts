@@ -1367,6 +1367,22 @@ describe('CLI presentation and snapshot boundaries', () => {
     const silent=run(cli,['--staged','--json'],{cwd:repo,env:testEnv()});
     expect(JSON.parse(silent.stdout).checks[0].reason).toBe('cannot materialize the Git index: snapshot exited with status 5');
   });
+  test.skipIf(!FOLDS_CASE)('staged review survives branches whose names differ only by case', () => {
+    // The monorepo held noam/HOA-7338-… packed and noam/hoa-7338-… loose. The
+    // snapshot's clone copied both branches, and deleting them in one transaction
+    // locked one path twice on a case-folding filesystem: every staged review
+    // failed before any check ran.
+    const repo=newRepo(); write(repo,'a.x','base'); const head=commit(repo);
+    expect(git(repo,'update-ref','refs/heads/noam/HOA-1',head).status).toBe(0);
+    expect(git(repo,'pack-refs','--all').status).toBe(0);
+    expect(git(repo,'update-ref','refs/heads/noam/hoa-1',head).status).toBe(0);
+    expect(git(repo,'for-each-ref','--format=%(refname)','refs/heads/noam').stdout.trim().split('\n')).toHaveLength(2);
+    write(repo,'a.x','indexed'); git(repo,'add','a.x');
+    const cli=isolatedGg({'probe.sh':'#!/bin/bash\n# gg-globs: *.x\nprintf "a.x: %s\\n" "$(cat a.x)"\n'});
+    const result=run(cli,['--staged','--json'],{cwd:repo,env:testEnv()});
+    expect(result.status,result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).checks).toEqual([{name:'probe',status:'completed',findings:['a.x: indexed']}]);
+  });
   test('a snapshot lock conflict names the failing command, the lock, and its holder', async () => {
     const repo=newRepo(); const cache=mkdtempSync(join(tmpdir(),'gg-pool-')); repos.push(cache);
     write(repo,'a.x','base'); commit(repo); write(repo,'a.x','indexed'); git(repo,'add','a.x');
