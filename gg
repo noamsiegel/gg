@@ -310,7 +310,10 @@ run_checks() {
       if [[ $snapshot_status -eq 124 || $snapshot_status -eq 137 ]]; then
         snapshot_failure="snapshot exceeded $GG_TIMEOUT seconds"
       else
-        snapshot_failure=$(sed '/^[[:space:]]*$/d' "$scratch/snapshot-error" | tail -n 1 | cut -c 1-500)
+        # Keep the whole bounded report: Git's lock message ends with advice,
+        # and the command, lock path and holder precede it.
+        snapshot_failure=$(sed '/^[[:space:]]*$/d' "$scratch/snapshot-error" | tail -n 12 |
+          awk 'NR > 1 { printf " | " } { printf "%s", $0 }' | cut -c 1-2000)
         snapshot_failure=${snapshot_failure:-snapshot exited with status $snapshot_status}
       fi
     fi

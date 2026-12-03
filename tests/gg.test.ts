@@ -1259,10 +1259,32 @@ describe('CLI presentation and snapshot boundaries', () => {
     writeFileSync(join(dirname(cli),'snapshot.sh'),'#!/bin/bash\necho "fatal: first" >&2\necho "error: unable to write a.x" >&2\nexit 1\n');
     const failed=run(cli,['--staged','--json'],{cwd:repo,env:testEnv()});
     expect(failed.status).toBe(1);
-    expect(JSON.parse(failed.stdout).checks[0].reason).toBe('cannot materialize the Git index: error: unable to write a.x');
+    expect(JSON.parse(failed.stdout).checks[0].reason).toBe('cannot materialize the Git index: fatal: first | error: unable to write a.x');
     writeFileSync(join(dirname(cli),'snapshot.sh'),'#!/bin/bash\nexit 5\n');
     const silent=run(cli,['--staged','--json'],{cwd:repo,env:testEnv()});
     expect(JSON.parse(silent.stdout).checks[0].reason).toBe('cannot materialize the Git index: snapshot exited with status 5');
+  });
+  test('a snapshot lock conflict names the failing command, the lock, and its holder', async () => {
+    const repo=newRepo(); const cache=mkdtempSync(join(tmpdir(),'gg-pool-')); repos.push(cache);
+    write(repo,'a.x','base'); commit(repo); write(repo,'a.x','indexed'); git(repo,'add','a.x');
+    const cli=isolatedGg({'probe.sh':'#!/bin/bash\n# gg-globs: *.x\ncat a.x\n'});
+    const review=()=>run(cli,['--staged','--json'],{cwd:repo,env:testEnv({XDG_CACHE_HOME:cache})});
+    expect(review().status).toBe(0);
+    const pool=join(cache,'gg/snapshots.noindex'); const [key]=readdirSync(pool); const [ready]=readdirSync(join(pool,key));
+    const lock=join(pool,key,ready,'.git/HEAD.lock');
+    const holder=spawn('/bin/bash',['-c','exec 3>"$1"; echo held; exec sleep 30','holder',lock],{stdio:['ignore','pipe','ignore']});
+    try {
+      await new Promise(resolve=>holder.stdout!.once('data',resolve));
+      const failed=review();
+      expect(failed.status).toBe(1);
+      const reason:string=JSON.parse(failed.stdout).checks[0].reason;
+      expect(reason).toContain(`Unable to create '`);
+      expect(reason).toMatch(/snapshot\.sh:\d+: `"\$\{snapshot_git\[@\]\}" update-ref --no-deref HEAD "\$head"` exited 128/);
+      if (commandExists('lsof')) expect(reason).toContain(`HEAD.lock: held by ${holder.pid} `);
+      else expect(reason).toContain('HEAD.lock: holder unknown: lsof is unavailable');
+    } finally {
+      holder.kill('SIGKILL');
+    }
   });
   test.skipIf(!FOLDS_CASE)('pre-commit staged review in a linked worktree survives case-colliding index paths', () => {
     // Reproduces the monorepo failure: its index holds LOA.pdf and loa.pdf, so the

@@ -2,6 +2,32 @@
 set -euo pipefail
 source_root=$1
 snapshot=$2
+# The core shows this script's stderr when a staged review cannot proceed. Git
+# names a lock it could not take but not who holds it, and the holder is gone by
+# the time anyone reads the report, so a failure also names its command and
+# every lock still present in either repository, with any process holding it.
+report_failure() {
+  local status=$1 line=$2 command=$3 source_git_dir common_dir git_dir lock holders
+  printf 'snapshot.sh:%s: `%s` exited %s\n' "$line" "$command" "$status" >&2
+  source_git_dir=$(git -C "$source_root" rev-parse --path-format=absolute --git-dir 2>/dev/null) || source_git_dir=""
+  common_dir=$(git -C "$source_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common_dir=""
+  [[ "$common_dir" != "$source_git_dir" ]] || common_dir=""
+  for git_dir in "$snapshot/.git" "$source_git_dir" "$common_dir"; do
+    [[ -n "$git_dir" && -d "$git_dir" ]] || continue
+    for lock in "$git_dir"/*.lock; do
+      [[ -e "$lock" ]] || continue
+      if ! command -v lsof >/dev/null 2>&1; then
+        holders='holder unknown: lsof is unavailable'
+      elif holders=$(lsof -t -- "$lock" 2>/dev/null | paste -sd , -) && [[ -n "$holders" ]]; then
+        holders="held by $(ps -o pid=,command= -p "$holders" 2>/dev/null | sed 's/^ *//' | paste -sd ';' - || printf 'pid %s' "$holders")"
+      else
+        holders='no process has it open'
+      fi
+      printf 'lock %s: %s\n' "$lock" "$holders" >&2
+    done
+  done
+}
+trap 'report_failure $? $LINENO "$BASH_COMMAND"' ERR
 isolated_git=(env)
 while IFS= read -r name; do isolated_git+=(-u "$name"); done \
   < <(git -C "$source_root" rev-parse --local-env-vars)
