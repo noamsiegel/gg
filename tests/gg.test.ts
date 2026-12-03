@@ -679,17 +679,19 @@ describe('blocking guard and secrets regression coverage', () => {
     });
 
     expect(result.status, combined(result)).toBe(1);
-    expect(result.stdout).toContain('secrets\n  (error: cannot attribute a gitleaks finding to one path');
+    expect(result.stderr).toContain('cannot review a file whose name contains a newline');
   });
 
-  test.skipIf(!commandExists('gitleaks'))('a real git push through an installed-layout hook blocks a quoted-name secret', () => {
-    // The installed layout: a bin/gg symlink that gg resolves back to its checkout.
+  // A repository whose pre-push hook calls gg through the installed layout: a
+  // bin/gg symlink that gg resolves back to its checkout. The clean base is
+  // already pushed, so the remote's head proves whether a later push landed.
+  function hookedRepo(guard: string): { repo: string; remote: string; base: string } {
     const prefix = mkdtempSync(join(tmpdir(), 'gg-prefix-'));
     repos.push(prefix);
     mkdirSync(join(prefix, 'bin'));
     symlinkSync(GG, join(prefix, 'bin', 'gg'));
     mkdirSync(join(prefix, 'hooks'));
-    writeFileSync(join(prefix, 'hooks', 'pre-push'), `#!/bin/bash\nexec "${join(prefix, 'bin', 'gg')}" guard pre-push -- apps/hoa\n`);
+    writeFileSync(join(prefix, 'hooks', 'pre-push'), `#!/bin/bash\nexec "${join(prefix, 'bin', 'gg')}" ${guard}\n`);
     chmodSync(join(prefix, 'hooks', 'pre-push'), 0o755);
     const remote = mkdtempSync(join(tmpdir(), 'gg-remote-'));
     repos.push(remote);
@@ -703,7 +705,11 @@ describe('blocking guard and secrets regression coverage', () => {
     const clean = git(repo, 'push', '-q', 'origin', 'main');
     expect(clean.status, combined(clean)).toBe(0);
     expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
+    return { repo, remote, base };
+  }
 
+  test.skipIf(!commandExists('gitleaks'))('a real git push through an installed-layout hook blocks a quoted-name secret', () => {
+    const { repo, remote, base } = hookedRepo('guard pre-push -- apps/hoa');
     const quoted = 'apps/hoa/a"b\\c.ts';
     write(repo, quoted, `export const token = '${STRIPE_SECRET}';\n`);
     commit(repo, 'HOA secret in a quoted name');
@@ -712,6 +718,36 @@ describe('blocking guard and secrets regression coverage', () => {
     expect(blocked.status, combined(blocked)).not.toBe(0);
     expect(combined(blocked)).toContain(`${quoted}:1:`);
     expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
+  });
+
+  test('a real git push refuses a file named only by newlines instead of skipping the guard', () => {
+    // Splitting NUL-separated names on newlines left nothing selected, and an
+    // empty selection skips both publication checks.
+    const { repo, remote, base } = hookedRepo('guard pre-push');
+    write(repo, '\n', `export const token = '${STRIPE_SECRET}';\n`);
+    commit(repo, 'secret in a file named by a newline');
+    const blocked = git(repo, 'push', 'origin', 'main');
+
+    expect(blocked.status, combined(blocked)).not.toBe(0);
+    expect(combined(blocked)).toContain('cannot review a file whose name contains a newline');
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
+  });
+
+  test.skipIf(!commandExists('gitleaks'))('a real scoped git push blocks a secret written over a symlink', () => {
+    // A symlink replaced by a regular file is a type change (T), which an
+    // ACMR selection left outside the scoped findings filter.
+    const { repo, remote } = hookedRepo('guard pre-push -- apps/hoa');
+    symlinkSync('safe.txt', join(repo, 'apps/hoa/config.ts'));
+    const linked = commit(repo, 'HOA symlink');
+    expect(git(repo, 'push', '-q', 'origin', 'main').status).toBe(0);
+    rmSync(join(repo, 'apps/hoa/config.ts'));
+    write(repo, 'apps/hoa/config.ts', `export const token = '${STRIPE_SECRET}';\n`);
+    commit(repo, 'secret over the symlink');
+    const blocked = git(repo, 'push', 'origin', 'main');
+
+    expect(blocked.status, combined(blocked)).not.toBe(0);
+    expect(combined(blocked)).toContain('apps/hoa/config.ts:1:');
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(linked);
   });
 
   test.skipIf(!commandExists('gitleaks'))('scoped guard does not rescan unchanged HOA secrets from the remote boundary', () => {

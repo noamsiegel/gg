@@ -98,7 +98,7 @@ Use `# gg-globs: *` to receive every changed file. The core filters the file lis
 | `GG_BASE` | Resolved base in branch mode; staged checks receive the snapshot HEAD; empty otherwise |
 | `GG_RANGE` | Git revision expression in range mode; pre-push uses `<local-sha> --not --remotes`; empty otherwise |
 | `GG_LOCAL_REF` | Exact local ref token from pre-push stdin; empty outside the guard |
-| `GG_FILES` | Newline-separated repository-relative Git paths matching the declared globs; never empty and may name deleted range files |
+| `GG_FILES` | Newline-separated repository-relative Git paths matching the declared globs; never empty and may name deleted range files. A selected name containing a newline fails the review instead of running checks |
 | `GG_MODE` | `branch`, `staged`, `paths`, or `range` |
 Checks print findings only, one per line, as `path:line: message` or `path: message` when no line is available. They do not print headings, banners, summaries, or blank lines. Presentation belongs to `gg`.
 

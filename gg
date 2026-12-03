@@ -138,15 +138,30 @@ range_args() {
 # Git C-quotes names holding `"`, `\` or control characters even with
 # core.quotePath=false. Checks and their tools see the real name, so a quoted
 # GG_FILES entry matched nothing: a scoped publication guard dropped a secret in
-# `apps/hoa/a"b.ts`. NUL-separated output carries every name verbatim; GG_FILES
-# stays newline-separated, so a name holding a newline cannot be expressed.
+# `apps/hoa/a"b.ts`. Selection therefore reads NUL-separated Git output.
+#
+# GG_FILES is newline-separated, so a name holding a newline cannot be one entry.
+# Splitting it hides the file from every check, and a name made only of newlines
+# vanished entirely: with nothing selected, the guard skipped both publication
+# checks. Selection refuses such a name instead.
+lines_from_nul() {
+  local name
+  while IFS= read -r -d '' name; do
+    if [[ "$name" == *$'\n'* ]]; then
+      printf 'gg: cannot review a file whose name contains a newline: %q\n' "$name" >&2
+      return 1
+    fi
+    printf '%s\n' "$name"
+  done
+}
+
 collect_files() {
   case "$GG_MODE" in
     branch)
       {
         git diff -z --name-only --diff-filter=ACMR "$GG_BASE...HEAD"
         git diff -z --name-only --diff-filter=ACMR HEAD
-      } | tr '\0' '\n' | existing_files
+      } | lines_from_nul | existing_files
       ;;
     staged)
       if [[ ${#GG_PATHS[@]} -gt 0 ]]; then
@@ -154,23 +169,24 @@ collect_files() {
           --name-only --cached --diff-filter=ACMR -- "${GG_PATHS[@]}"
       else
         git diff -z --name-only --cached --diff-filter=ACMR
-      fi | tr '\0' '\n' | existing_files
+      fi | lines_from_nul | existing_files
       ;;
     paths)
       git -C "$GG_INVOKE_DIR" ls-files -z \
-        --cached --others --exclude-standard --full-name -- "${GG_PATHS[@]}" | tr '\0' '\n' | existing_files
+        --cached --others --exclude-standard --full-name -- "${GG_PATHS[@]}" | lines_from_nul | existing_files
       ;;
     range)
+      # T as well: a symlink replaced by a regular file publishes new content.
       local -a rargs=()
       range_args rargs
       if [[ ${#GG_PATHS[@]} -gt 0 ]]; then
         git -C "$GG_INVOKE_DIR" log -z --no-relative \
-          --name-only --pretty=format: --diff-filter=ACMR \
+          --name-only --pretty=format: --diff-filter=ACMRT \
           "${rargs[@]}" -- "${GG_PATHS[@]}"
       else
         git log -z --name-only --pretty=format: \
-          --diff-filter=ACMR "${rargs[@]}"
-      fi | tr '\0' '\n' | sed '/^$/d' | sort -u
+          --diff-filter=ACMRT "${rargs[@]}"
+      fi | lines_from_nul | sed '/^$/d' | sort -u
       ;;
   esac
 }
