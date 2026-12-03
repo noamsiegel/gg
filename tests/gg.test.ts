@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -680,6 +680,38 @@ describe('blocking guard and secrets regression coverage', () => {
 
     expect(result.status, combined(result)).toBe(1);
     expect(result.stdout).toContain('secrets\n  (error: cannot attribute a gitleaks finding to one path');
+  });
+
+  test.skipIf(!commandExists('gitleaks'))('a real git push through an installed-layout hook blocks a quoted-name secret', () => {
+    // The installed layout: a bin/gg symlink that gg resolves back to its checkout.
+    const prefix = mkdtempSync(join(tmpdir(), 'gg-prefix-'));
+    repos.push(prefix);
+    mkdirSync(join(prefix, 'bin'));
+    symlinkSync(GG, join(prefix, 'bin', 'gg'));
+    mkdirSync(join(prefix, 'hooks'));
+    writeFileSync(join(prefix, 'hooks', 'pre-push'), `#!/bin/bash\nexec "${join(prefix, 'bin', 'gg')}" guard pre-push -- apps/hoa\n`);
+    chmodSync(join(prefix, 'hooks', 'pre-push'), 0o755);
+    const remote = mkdtempSync(join(tmpdir(), 'gg-remote-'));
+    repos.push(remote);
+    expect(git(remote, 'init', '-q', '--bare').status).toBe(0);
+
+    const repo = newRepo();
+    expect(git(repo, 'config', 'core.hooksPath', join(prefix, 'hooks')).status).toBe(0);
+    expect(git(repo, 'remote', 'add', 'origin', remote).status).toBe(0);
+    write(repo, 'apps/hoa/safe.txt', 'base\n');
+    const base = commit(repo, 'base');
+    const clean = git(repo, 'push', '-q', 'origin', 'main');
+    expect(clean.status, combined(clean)).toBe(0);
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
+
+    const quoted = 'apps/hoa/a"b\\c.ts';
+    write(repo, quoted, `export const token = '${STRIPE_SECRET}';\n`);
+    commit(repo, 'HOA secret in a quoted name');
+    const blocked = git(repo, 'push', 'origin', 'main');
+
+    expect(blocked.status, combined(blocked)).not.toBe(0);
+    expect(combined(blocked)).toContain(`${quoted}:1:`);
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
   });
 
   test.skipIf(!commandExists('gitleaks'))('scoped guard does not rescan unchanged HOA secrets from the remote boundary', () => {
