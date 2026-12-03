@@ -102,7 +102,7 @@ Use `# gg-globs: *` to receive every changed file. The core filters the file lis
 | `GG_MODE` | `branch`, `staged`, `paths`, or `range` |
 Checks print findings only, one per line, as `path:line: message` or `path: message` when no line is available. They do not print headings, banners, summaries, or blank lines. Presentation belongs to `gg`.
 
-For scoped staged and pre-push reviews, checks also receive the unchanged separator and pathspec arguments as `-- <pathspec>...`. Checks that produce their own Git input must apply those arguments or the Git-produced `GG_FILES` as literal top-level pathspecs, never filter worktree output.
+For scoped staged and pre-push reviews, checks also receive the unchanged separator and pathspec arguments as `-- <pathspec>...`. Checks that produce their own Git input must apply those arguments or the Git-produced `GG_FILES` as literal top-level pathspecs, or keep only findings whose path is in `GG_FILES`; never filter worktree output.
 
 | Exit | Meaning |
 |---|---|

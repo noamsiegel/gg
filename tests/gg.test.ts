@@ -691,67 +691,7 @@ describe('blocking guard and secrets regression coverage', () => {
     expect(readFileSync(join(repo, '.git/index'))).toEqual(indexBefore);
   });
 
-  test.skipIf(!commandExists('gitleaks'))('signed annotated tags are stripped in temporary scoped history', () => {
-    const repo = newRepo();
-    write(repo, 'base.txt', 'base\n');
-    const base = commit(repo, 'base');
-    expect(git(repo, 'update-ref', 'refs/remotes/origin/main', base).status).toBe(0);
-    write(repo, 'apps/hoa/safe.txt', 'safe\n');
-    const head = commit(repo, 'safe HOA change');
-    const tagObject = [
-      `object ${head}`,
-      'type commit',
-      'tag synthetic-signed',
-      'tagger gg test <gg@example.test> 1700000000 +0000',
-      '',
-      'synthetic signed tag',
-      '-----BEGIN PGP SIGNATURE-----',
-      'not-a-real-signature',
-      '-----END PGP SIGNATURE-----',
-      '',
-    ].join('\n');
-    const hashed = run('git', ['hash-object', '-t', 'tag', '-w', '--stdin'], {
-      cwd: repo,
-      env: testEnv(),
-      input: tagObject,
-    });
-    expect(hashed.status, combined(hashed)).toBe(0);
-    expect(git(repo, 'update-ref', 'refs/tags/synthetic-signed', hashed.stdout.trim()).status).toBe(0);
-
-    const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
-      input: `refs/heads/main ${head} refs/heads/main ${base}\n`,
-    });
-
-    expect(result.status, combined(result)).toBe(0);
-    expect(result.stdout).toContain('guard pre-push');
-  });
-
-  test.skipIf(!commandExists('gitleaks'))('existing export ref cannot redirect a scoped guard to different history', () => {
-    const repo = newRepo();
-    write(repo, 'base.txt', 'base\n');
-    const base = commit(repo, 'base');
-    expect(git(repo, 'update-ref', 'refs/remotes/origin/main', base).status).toBe(0);
-    write(repo, 'apps/hoa/safe.ts', 'export const safe = true;\n');
-    const head = commit(repo, 'safe HOA change');
-    const collisionRef = `refs/heads/gg-scope-${head}`;
-
-    expect(git(repo, 'checkout', '-q', '-b', 'collision-work', base).status).toBe(0);
-    write(repo, 'apps/hoa/safe.ts', `export const token = '${STRIPE_SECRET}';\n`);
-    const collision = commit(repo, 'collision secret');
-    expect(git(repo, 'update-ref', collisionRef, collision).status).toBe(0);
-    expect(git(repo, 'checkout', '-q', 'main').status).toBe(0);
-    expect(git(repo, 'branch', '-D', 'collision-work').status).toBe(0);
-
-    const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
-      input: `refs/heads/main ${head} refs/heads/main ${base}\n`,
-    });
-
-    expect(result.status, combined(result)).toBe(0);
-    expect(result.stdout).toContain('guard pre-push');
-    expect(result.stdout).not.toContain('collision secret');
-  });
-
-  test.skipIf(!commandExists('gitleaks'))('annotated local tag rewrites a filtered target and still scans selected history', () => {
+  test.skipIf(!commandExists('gitleaks'))('pushing an annotated tag scans the selected history it publishes', () => {
     const repo = newRepo();
     write(repo, 'apps/hoa/safe.txt', 'base\n');
     const base = commit(repo, 'base');
@@ -771,7 +711,7 @@ describe('blocking guard and secrets regression coverage', () => {
     expect(result.stdout).toContain('apps/hoa/tagged-secret.ts');
   });
 
-  test.skipIf(!commandExists('gitleaks'))('scoped guard maps HEAD to an imported ref and scans deleted HOA secret history', () => {
+  test.skipIf(!commandExists('gitleaks'))('scoped guard scans deleted HOA secret history pushed from HEAD', () => {
     const repo = newRepo();
     write(repo, 'apps/hoa/safe.txt', 'base\n');
     const base = commit(repo, 'base');
@@ -788,36 +728,71 @@ describe('blocking guard and secrets regression coverage', () => {
     expect(result.stdout).toContain('apps/hoa/secret.ts');
   });
 
-  test.skipIf(!commandExists('gitleaks'))('scoped guard fails closed when local ref no longer matches buffered SHA', () => {
+  test.skipIf(!commandExists('gitleaks'))('scoped guard scans the object Git supplied, not where the local ref points now', () => {
     const repo = newRepo();
     write(repo, 'apps/hoa/safe.txt', 'base\n');
     const base = commit(repo, 'base');
-    write(repo, 'apps/hoa/safe.txt', 'changed\n');
-    commit(repo, 'changed');
+    write(repo, 'apps/hoa/secret.ts', `export const token = '${STRIPE_SECRET}';\n`);
+    commit(repo, 'unpushed HOA secret');
 
     const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
-      input: `HEAD ${base} refs/heads/feature ${base}\n`,
+      input: `HEAD ${base} refs/heads/feature ${'0'.repeat(40)}\n`,
     });
 
-    expect(result.status, combined(result)).toBe(1);
-    expect(result.stdout).toContain('secrets\n  (error:');
+    expect(result.status, combined(result)).toBe(0);
+    expect(result.stdout).toContain('guard pre-push');
+    expect(result.stdout).not.toContain('secret.ts');
   });
 
-  test.skipIf(!commandExists('gitleaks'))('scoped guard fails closed for raw and expression local refs', () => {
+  test.skipIf(!commandExists('gitleaks'))('scoped guard scans raw object names and expressions pushed as local refs', () => {
     const repo = newRepo();
     write(repo, 'apps/hoa/safe.txt', 'base\n');
-    commit(repo, 'base');
-    write(repo, 'apps/hoa/safe.txt', 'changed\n');
-    const head = commit(repo, 'changed');
+    const base = commit(repo, 'base');
+    expect(git(repo, 'update-ref', 'refs/remotes/origin/main', base).status).toBe(0);
+    write(repo, 'apps/hoa/secret.ts', `export const token = '${STRIPE_SECRET}';\n`);
+    const head = commit(repo, 'HOA secret');
 
+    // `git push origin <sha>:refs/heads/feature` names the source exactly as typed.
     for (const localRef of [head, 'HEAD~0']) {
       const result = gg(repo, ['guard', 'pre-push', '--', 'apps/hoa'], {
         input: `${localRef} ${head} refs/heads/feature ${'0'.repeat(40)}\n`,
       });
 
       expect(result.status, combined(result)).toBe(1);
-      expect(result.stdout).toContain('secrets\n  (error:');
+      expect(result.stdout).toContain('apps/hoa/secret.ts:1:');
+      expect(result.stdout).not.toContain('(error:');
     }
+  });
+
+  test.skipIf(!commandExists('gitleaks'))('offline partial clone scopes a push without fetching history outside the range', () => {
+    // Exporting a changed file's whole history needed every historical blob of
+    // it: a partial clone fetched each one, or failed offline, before scanning
+    // a one-commit push.
+    const upstream = newRepo();
+    write(upstream, 'apps/hoa/config.ts', 'export const version = 1;\n');
+    commit(upstream, 'old HOA history');
+    write(upstream, 'apps/hoa/config.ts', 'export const version = 2;\n');
+    const published = commit(upstream, 'published HOA head');
+    const oldBlob = git(upstream, 'rev-parse', `${published}~1:apps/hoa/config.ts`).stdout.trim();
+    expect(git(upstream, 'config', 'uploadpack.allowFilter', 'true').status).toBe(0);
+
+    const repo = newRepo();
+    const partial = join(repo, 'partial');
+    const clone = git(repo, 'clone', '-q', '--filter=blob:none', `file://${upstream}`, partial);
+    expect(clone.status, combined(clone)).toBe(0);
+    expect(git(partial, 'config', 'core.hooksPath', '/dev/null').status).toBe(0);
+    expect(git(partial, 'remote', 'set-url', 'origin', join(repo, 'offline.git')).status).toBe(0);
+    expect(git(partial, 'rev-list', '--objects', '--all', '--missing=print').stdout).toContain(`?${oldBlob}`);
+    write(partial, 'apps/hoa/config.ts', `export const version = 2;\nexport const token = '${STRIPE_SECRET}';\n`);
+    const head = commit(partial, 'HOA secret');
+
+    const result = gg(partial, ['guard', 'pre-push', '--', 'apps/hoa'], {
+      input: `refs/heads/main ${head} refs/heads/main ${published}\n`,
+    });
+
+    expect(result.status, combined(result)).toBe(1);
+    expect(result.stdout).toContain('apps/hoa/config.ts:2:');
+    expect(result.stdout).not.toContain('(error:');
   });
 
   test('scoped guard ignores non-HOA large-file history and blocks deleted HOA large-file history', () => {
