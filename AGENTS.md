@@ -5,7 +5,7 @@ This file orients agents working on **gg** itself. Read `CONTEXT.md` for the loa
 ## How to work here
 
 - **This repo direct-main. Never open pull request.**
-- Verification local: install checkout into scratch prefix (`bin/` plus sibling `share/git-guardrails/`) drive real `git commit`, because `bun test` alone not exercise shim, Homebrew binary on `PATH` whatever version was last released.
+- Verify locally through a real Git hook, not only `bun test`: symlink a scratch `<prefix>/bin/gg` to this checkout's `gg` (the layout `install.sh` makes under `BIN_DIR` and `GG_HOME`; `gg` finds `checks/` and `snapshot.sh` through the resolved link), point a throwaway repository's hook at it, and drive a real `git commit` or `git push`. Most tests call `gg` directly, outside Git's hook environment, and the `gg` on `PATH` is the last released version.
 - Put orchestration, file selection, Git range handling, result classification, and all presentation in the `gg` core executable.
 - Put one review implementation in each executable `checks/*.sh` file. Do not add a registry or a second presentation path.
 - Never author or modify per-repository configuration. Checks either need no configuration or honor a contracts file the repository already owns.
