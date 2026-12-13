@@ -10,13 +10,14 @@
 
 set -euo pipefail
 
-source "$(dirname "$0")/runners"
+check_directory="$(cd "$(dirname "$0")" && pwd)"
+source "$check_directory/runners"
 gg_require_runner python vulture
 
 cd "$GG_ROOT"
 # Bash 3.2 has no `mapfile`, so keep the Git-produced path set in a temporary
 # file. The prepared runner's Python process loads that list after startup,
-# avoiding ARG_MAX while preserving one Vulture instance and one usage graph.
+# avoiding ARG_MAX while preserving one whole-program usage graph.
 # The explicit empty case command also avoids a Bash 3.2 parser bug.
 python_file_list=$(mktemp)
 output=$(mktemp)
@@ -38,12 +39,18 @@ status=0
 runner_python="${runner%/*}/python"
 "$runner_python" -c '
 import ast
+import hashlib
+import json
+import os
+import sqlite3
 import sys
+import time
 from pathlib import Path
 
+import vulture as vulture_package
 from vulture import utils as vulture_utils
 from vulture.config import InputError, make_config
-from vulture.core import Vulture
+from vulture.core import Item, Vulture, _is_test_file
 from vulture.utils import ExitCode
 
 def is_python_source(path):
@@ -105,11 +112,120 @@ def read_python_or_hex_cell(path):
             transformed.append(line)
     return "".join(transformed)
 
+# Existing staged snapshots cache source bytes, not the Vulture AST walk. Cache
+# per-module facts, never the final findings: every run still rebuilds the full
+# graph, applies current exclusions and loads the current import whitelists.
+# SQLite batches avoid creating thousands of cache files/filesystem events.
+collections = (
+    "defined_attrs", "defined_classes", "defined_funcs", "defined_imports",
+    "defined_methods", "defined_props", "defined_vars", "unreachable_code",
+)
+cache = None
+pending = []
+root = Path.cwd().resolve()
+fingerprint = hashlib.sha256(
+    Path(sys.argv[2]).read_bytes()
+    + json.dumps([
+        vulture_package.__version__, sys.version,
+        config["ignore_names"], config["ignore_decorators"],
+    ]).encode()
+).digest()
+if not config["verbose"]:
+    try:
+        directory = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "gg/vulture.noindex"
+        directory.mkdir(parents=True, exist_ok=True)
+        cache = sqlite3.connect(directory / "analysis.sqlite3", timeout=0.05)
+        cache.execute("PRAGMA journal_mode=WAL")
+        cache.execute("CREATE TABLE IF NOT EXISTS analysis (key TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL) WITHOUT ROWID")
+        cache.execute("CREATE INDEX IF NOT EXISTS analysis_created ON analysis (created)")
+        with cache:
+            cache.execute("DELETE FROM analysis WHERE created < ?", (int(time.time()) - 7 * 86400,))
+    except (OSError, sqlite3.Error):
+        if cache is not None:
+            cache.close()
+        cache = None
+
+def flush_cache():
+    global cache
+    if cache is not None and pending:
+        try:
+            with cache:
+                cache.executemany("INSERT OR REPLACE INTO analysis VALUES (?, ?, ?)", pending)
+        except sqlite3.Error:
+            cache.close()
+            cache = None
+    pending.clear()
+
+def cached_scan(code, filename=""):
+    global cache
+    if cache is None:
+        return Vulture.scan(vulture, code, filename)
+    filename = Path(filename)
+    # Vulture treats test files specially, including test-named ancestors outside
+    # the repository. Retain that context while sharing facts across checkouts.
+    path = str(filename.relative_to(root)) if filename.is_relative_to(root) else str(filename)
+    digest = hashlib.sha256(fingerprint)
+    digest.update(json.dumps([path, _is_test_file(filename)]).encode())
+    digest.update(code.encode())
+    key = digest.hexdigest()
+    try:
+        row = cache.execute("SELECT payload FROM analysis WHERE key = ?", (key,)).fetchone()
+    except sqlite3.Error:
+        cache.close()
+        cache = None
+        pending.clear()
+        return Vulture.scan(vulture, code, filename)
+    module = Vulture(ignore_names=config["ignore_names"], ignore_decorators=config["ignore_decorators"])
+    hit = False
+    if row is not None:
+        try:
+            facts = json.loads(row[0])
+            if not isinstance(facts, list) or len(facts) != len(collections) + 1 or not all(isinstance(group, list) for group in facts):
+                raise ValueError("invalid cached module")
+            for name, group in zip(collections, facts):
+                for fields in group:
+                    if not isinstance(fields, list) or len(fields) != 6 or not all(type(value) is kind for value, kind in zip(fields, (str, str, int, int, str, int))):
+                        raise ValueError("invalid cached definition")
+                    item_name, typ, first, last, message, confidence = fields
+                    if not 0 < first <= last or not 0 <= confidence <= 100:
+                        raise ValueError("invalid cached location")
+                    getattr(module, name).append(Item(item_name, typ, filename, first, last, message, confidence))
+            if not all(isinstance(name, str) for name in facts[-1]):
+                raise ValueError("invalid cached usage")
+            module.used_names.update(facts[-1])
+            hit = True
+        except (TypeError, ValueError):
+            # A damaged optional cache must never turn analysis into a clean run.
+            module = Vulture(ignore_names=config["ignore_names"], ignore_decorators=config["ignore_decorators"])
+    if not hit:
+        Vulture.scan(module, code, filename)
+        if module.exit_code == ExitCode.NoDeadCode:
+            facts = [
+                [[item.name, item.typ, item.first_lineno, item.last_lineno, item.message, item.confidence]
+                 for item in getattr(module, name)]
+                for name in collections
+            ]
+            facts.append(sorted(module.used_names))
+            pending.append((key, json.dumps(facts, separators=(",", ":")), int(time.time())))
+            if len(pending) >= 256:
+                flush_cache()
+    for name in collections:
+        getattr(vulture, name).extend(getattr(module, name))
+    vulture.used_names.update(module.used_names)
+    if module.exit_code == ExitCode.InvalidInput:
+        vulture.exit_code = module.exit_code
+
+if cache is not None:
+    vulture.scan = cached_scan
+
 ast.parse = parse_compatible_type_comments
 vulture_utils.read_file = read_python_or_hex_cell
 try:
     vulture.scavenge(config["paths"], exclude=config["exclude"])
 finally:
+    flush_cache()
+    if cache is not None:
+        cache.close()
     ast.parse = original_parse
     vulture_utils.read_file = original_read_file
 scan_status = vulture.exit_code
@@ -122,7 +238,7 @@ report_status = vulture.report(
 raise SystemExit(
     ExitCode.InvalidInput if scan_status == ExitCode.InvalidInput else report_status
 )
-' "$python_file_list" >"$output" || status=$?
+' "$python_file_list" "$check_directory/dead-code.sh" >"$output" || status=$?
 # Vulture exits 3 when it found dead code. That is a successful check run.
 # The adapter uses 4 when every discovered Python path is a declared template.
 if (( status == 4 )); then

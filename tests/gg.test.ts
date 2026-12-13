@@ -958,6 +958,105 @@ describe('Python check regressions', () => {
     expect(result.stderr).not.toContain('newline in string');
   });
 
+  test('dead-code reuses module analysis without freezing whole-program references or filenames', () => {
+    const repo = newRepo();
+    const support = mkdtempSync(join(tmpdir(), 'gg-vulture-cache-test-'));
+    repos.push(support);
+    const trace = join(support, 'scans');
+    const cache = join(support, 'cache');
+    write(support, 'sitecustomize.py', `import os
+from pathlib import Path
+from vulture.core import Vulture
+original_scan = Vulture.scan
+def traced_scan(self, code, filename=""):
+    with open(os.environ["GG_TEST_SCAN_LOG"], "a") as log:
+        log.write(Path(filename).name + "\\n")
+    return original_scan(self, code, filename)
+Vulture.scan = traced_scan
+`);
+    const env = { PYTHONPATH: support, GG_TEST_SCAN_LOG: trace, XDG_CACHE_HOME: cache };
+    const check = (root = repo, extra = {}) => {
+      writeFileSync(trace, '');
+      const result = directCheck(root, 'dead-code', 'selected.py', { ...env, ...extra });
+      expect(result.status, combined(result)).toBe(0);
+      return { ...result, scans: readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).sort() };
+    };
+    const selected = 'def cross_file_live():\n    return 1\n\ndef selected_unused():\n    return 2\n';
+    const caller = 'from selected import cross_file_live\nprint(cross_file_live())\n';
+    write(repo, 'selected.py', selected);
+    write(repo, 'caller.py', caller);
+    const cold = check();
+    expect(cold.stdout).toContain('selected_unused');
+    expect(cold.stdout).not.toContain('cross_file_live');
+    expect(cold.scans).toEqual(['caller.py', 'selected.py']);
+    const warm = check();
+    expect(warm.stdout).toBe(cold.stdout);
+    expect(warm.scans).toEqual([]);
+
+    // Neither size nor mtime can stand in for the current caller's bytes.
+    const previous = statSync(join(repo, 'caller.py'));
+    write(repo, 'caller.py', `${'#'.repeat(Buffer.byteLength(caller) - 1)}\n`);
+    utimesSync(join(repo, 'caller.py'), previous.atime, previous.mtime);
+    const changed = check();
+    expect(changed.stdout).toContain('cross_file_live');
+    expect(changed.scans).toEqual(['caller.py']);
+    write(repo, 'added.py', caller);
+    const added = check();
+    expect(added.stdout).not.toContain('cross_file_live');
+    expect(added.scans).toEqual(['added.py']);
+    rmSync(join(repo, 'added.py'));
+    const removed = check();
+    expect(removed.stdout).toContain('cross_file_live');
+    expect(removed.scans).toEqual([]);
+
+    // Identical indexed content in another checkout must report its own paths.
+    const other = newRepo();
+    write(other, 'selected.py', selected);
+    write(other, 'caller.py', caller);
+    const reused = check(other);
+    expect(reused.scans).toEqual([]);
+    expect(reused.stdout).toBe(cold.stdout);
+    write(other, 'pyproject.toml', '[tool.vulture]\nignore_names = ["selected_unused"]\n');
+    const configured = check(other);
+    expect(configured.stdout).toBe('');
+    expect(configured.scans).toEqual(['caller.py', 'selected.py']);
+    write(other, 'pyproject.toml', '[tool.vulture]\nmin_confidence = 100\n');
+    const confidence = check(other);
+    expect(confidence.stdout).toBe('');
+    expect(confidence.scans).toEqual([]);
+    write(other, 'pyproject.toml', '[tool.vulture]\nexclude = ["caller.py"]\n');
+    const excluded = check(other);
+    expect(excluded.stdout).toContain('cross_file_live');
+    expect(excluded.stdout).toContain('selected_unused');
+    expect(excluded.scans).toEqual([]);
+    const context = newRepo();
+    const testLike = 'def test_context_sensitive():\n    return 1\n';
+    write(context, 'selected.py', testLike);
+    expect(check(context).stdout).toContain('test_context_sensitive');
+    const nested = join(context, 'tests', 'checkout');
+    write(nested, 'selected.py', testLike);
+    expect(git(nested, 'init', '-q').status).toBe(0);
+    const testContext = check(nested);
+    expect(testContext.stdout).toBe('');
+    expect(testContext.scans).toEqual(['selected.py']);
+
+    write(repo, 'broken.py', 'def broken(:\n');
+    for (let i = 0; i < 2; i++) {
+      const invalid = directCheck(repo, 'dead-code', 'selected.py', env);
+      expect(invalid.status).toBe(3);
+      expect(invalid.stderr).toContain('invalid syntax');
+      expect(invalid.stdout).toContain('cross_file_live');
+    }
+    rmSync(join(repo, 'broken.py'));
+    writeFileSync(join(cache, 'gg', 'vulture.noindex', 'analysis.sqlite3'), 'invalid database');
+    const corrupt = check();
+    expect(corrupt.stdout).toBe(removed.stdout);
+    expect(corrupt.scans).toEqual(['caller.py', 'selected.py']);
+    const unwritable = check(repo, { XDG_CACHE_HOME: trace });
+    expect(unwritable.stdout).toBe(removed.stdout);
+    expect(unwritable.scans).toEqual(['caller.py', 'selected.py']);
+  }, 15000);
+
   test('dead-code exceeds ARG_MAX while retaining whole-program references and selected-only findings', () => {
     const repo = newRepo();
     const argMax = Number(run('getconf', ['ARG_MAX']).stdout.trim());
