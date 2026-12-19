@@ -19,6 +19,24 @@ fi
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gg-secrets.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT
 
+# Extend the built-in rules without letting repository or environment config
+# weaken them. Only complete Django dependency tuples, not other migration
+# contents or tuple lines with appended code/comments, are false positives.
+cat >"$tmp_dir/gitleaks.toml" <<'EOF'
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Django migration dependency tuples"
+condition = "AND"
+paths = ['''(^|/)migrations/[^/]+\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*\([ \t]*(?:'[A-Za-z_][A-Za-z0-9_]*'|"[A-Za-z_][A-Za-z0-9_]*")[ \t]*,[ \t]*(?:'[0-9]{4}_[A-Za-z0-9_]+'|"[0-9]{4}_[A-Za-z0-9_]+")[ \t]*\)[ \t]*,?\s*$''']
+EOF
+
 # Each finding is two lines: its exact path, used only to apply a pathspec
 # scope, then the record gg prints.
 cat >"$tmp_dir/report.tmpl" <<'EOF'
@@ -36,6 +54,7 @@ stderr_log="$tmp_dir/gitleaks.err"
 # against gitleaks 8.30.1; a silent false "no secrets" is the worst failure this
 # check has, so the report file's existence is treated as part of the verdict.
 report_args=(
+  --config "$tmp_dir/gitleaks.toml"
   --no-banner
   --report-format template
   --report-template "$tmp_dir/report.tmpl"

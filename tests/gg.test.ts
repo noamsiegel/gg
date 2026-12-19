@@ -708,6 +708,70 @@ describe('blocking guard and secrets regression coverage', () => {
     return { repo, remote, base };
   }
 
+  test.skipIf(!commandExists('gitleaks'))('Django migration dependency tuples pass the secrets check and a real pre-push hook', () => {
+    const { repo, remote } = hookedRepo('guard pre-push');
+    const name = ['0784', 'dues', 'verification', 'decision'].join('_');
+    const files = ['apps/hoa/api/migrations/0785_next.py', 'migrations/0785_next.py'];
+    const tuples = `    ('api', '${name}'),\n\t("api", "${name}") \t\n`;
+    for (const path of files) write(repo, path, tuples);
+
+    const checked = directCheck(repo, 'secrets', files.join('\n'));
+    expect(checked.status, combined(checked)).toBe(0);
+    expect(checked.stdout).toBe('');
+    const head = commit(repo, 'Django dependencies');
+    const pushed = git(repo, 'push', 'origin', 'main');
+    expect(pushed.status, combined(pushed)).toBe(0);
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(head);
+  });
+
+  test.skipIf(!commandExists('gitleaks')).each([
+    'apps/hoa/api/dependencies.py',
+    'apps/hoa/api/notmigrations/0785_next.py',
+    'apps/hoa/api/migrations/0785_next.txt',
+    'apps/hoa/api/migrations/0785_next.py.txt',
+  ])('Django migration dependency tuple stays flagged at non-migration path %s', (path) => {
+    const repo = newRepo();
+    const name = ['0784', 'dues', 'verification', 'decision'].join('_');
+    write(repo, path, `    ('api', '${name}'),\n`);
+
+    const checked = directCheck(repo, 'secrets', path);
+    expect(checked.status, combined(checked)).toBe(0);
+    expect(checked.stdout).toContain(`${path}:1: generic-api-key`);
+  });
+
+  test.skipIf(!commandExists('gitleaks')).each([
+    'assignment',
+    'appended comment',
+    'prepended assignment',
+  ])('Django migrations retain generic-api-key detection for %s', (kind) => {
+    const repo = newRepo();
+    const path = 'apps/hoa/api/migrations/0785_next.py';
+    const key = ['w7Kp2', 'Nz9Qx', '4Vr6B', 's8Tj3', 'Yh5Mf', 'Ua1Lc'].join('');
+    const name = ['0784', 'dues', 'verification', 'decision'].join('_');
+    const tuple = `    ('api', '${name}'),`;
+    const line = kind === 'assignment' ? `API_KEY = "${key}"`
+      : kind === 'appended comment' ? `${tuple} # api_key=${key}`
+      : `api_key="${key}"; ${tuple}`;
+    write(repo, path, `${line}\n`);
+
+    const checked = directCheck(repo, 'secrets', path);
+    expect(checked.status, combined(checked)).toBe(0);
+    expect(checked.stdout).toContain(`${path}:1: generic-api-key`);
+  });
+
+  test.skipIf(!commandExists('gitleaks'))('Django migrations still block a real pre-push hook on an API key', () => {
+    const { repo, remote, base } = hookedRepo('guard pre-push');
+    const path = 'apps/hoa/api/migrations/0785_next.py';
+    const key = ['w7Kp2', 'Nz9Qx', '4Vr6B', 's8Tj3', 'Yh5Mf', 'Ua1Lc'].join('');
+    write(repo, path, `API_KEY = "${key}"\n`);
+    commit(repo, 'API key in migration');
+
+    const blocked = git(repo, 'push', 'origin', 'main');
+    expect(blocked.status, combined(blocked)).not.toBe(0);
+    expect(combined(blocked)).toContain(`${path}:1: generic-api-key`);
+    expect(git(remote, 'rev-parse', 'refs/heads/main').stdout.trim()).toBe(base);
+  });
+
   test.skipIf(!commandExists('gitleaks'))('a real git push through an installed-layout hook blocks a quoted-name secret', () => {
     const { repo, remote, base } = hookedRepo('guard pre-push -- apps/hoa');
     const quoted = 'apps/hoa/a"b\\c.ts';
