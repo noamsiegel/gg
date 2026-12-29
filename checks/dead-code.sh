@@ -133,12 +133,17 @@ index_reader = None
 def read_index(path):
     global index_reader
     if index_reader is None:
-        index_reader = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # A review never downloads into the reviewed repository: in a partial
+        # clone Git would otherwise fetch each left-out file on its own.
+        index_reader = subprocess.Popen(
+            ["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        )
     index_reader.stdin.write(absent_modules[path].encode() + b"\n")
     index_reader.stdin.flush()
     header = index_reader.stdout.readline().split()
     if len(header) != 3:
-        raise SystemExit(f"Error: {path} could not be read from the Git index.")
+        raise SystemExit(f"Error: {path.relative_to(root)} is not checked out and its content is not in this clone; gg does not download it.")
     source = io.BytesIO(index_reader.stdout.read(int(header[2]) + 1)[:-1])
     try:
         encoding, _ = tokenize.detect_encoding(source.readline)

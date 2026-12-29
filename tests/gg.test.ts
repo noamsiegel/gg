@@ -1176,6 +1176,26 @@ Vulture.scan = traced_scan
     expect(broken.stderr).toContain('apps/b/broken.py');
   }, 15000);
 
+  test('dead-code never downloads files a sparse partial clone left out', () => {
+    const upstream = newRepo();
+    write(upstream, 'apps/a/selected.py', 'def unused():\n    return 1\n');
+    write(upstream, 'apps/b/caller.py', 'print(2)\n');
+    commit(upstream);
+    expect(git(upstream, 'config', 'uploadpack.allowFilter', 'true').status).toBe(0);
+    const missingBlob = git(upstream, 'rev-parse', 'HEAD:apps/b/caller.py').stdout.trim();
+    const partial = join(upstream, 'partial');
+    const clone = git(upstream, 'clone', '-q', '--filter=blob:none', '--sparse', `file://${upstream}`, partial);
+    expect(clone.status, combined(clone)).toBe(0);
+    expect(git(partial, 'sparse-checkout', 'set', 'apps/a').status).toBe(0);
+    const missing = () => git(partial, 'rev-list', '--objects', '--all', '--missing=print').stdout;
+    expect(missing()).toContain(`?${missingBlob}`);
+
+    const result = directCheck(partial, 'dead-code', 'apps/a/selected.py');
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('apps/b/caller.py is not checked out and its content is not in this clone');
+    expect(missing()).toContain(`?${missingBlob}`);
+  });
+
   test('dead-code ignores a tracked file deleted from the working tree', () => {
     const repo = newRepo();
     write(repo, 'selected.py', 'def once_live():\n    return 1\n');
