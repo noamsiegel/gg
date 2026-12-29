@@ -6,7 +6,9 @@
 # whole-program view because a function defined in a changed file can be called
 # from an unchanged file; analyzing only the diff would invent a dead-code
 # finding. Git supplies the input set so tracked code is included while ignored
-# files and common generated or vendored directories are excluded cheaply.
+# files and common generated or vendored directories are excluded cheaply. Tracked
+# files that a sparse checkout leaves out are read from the index, because their
+# callers count too.
 
 set -euo pipefail
 
@@ -22,13 +24,15 @@ cd "$GG_ROOT"
 python_file_list=$(mktemp)
 output=$(mktemp)
 trap 'rm -f "$python_file_list" "$output"' EXIT
-while IFS= read -r path; do
+# Tags from ls-files -t: S is left out by a sparse checkout, R is deleted from
+# the working tree.
+while IFS=" " read -r tag path; do
   [[ -n "$path" ]] || continue
   case "/$path/" in
     */.venv/*|*/node_modules/*|*/build/*|*/dist/*|*/.git/*) : ;;
-    *) printf '%s\n' "$path" ;;
+    *) printf '%s %s\n' "$tag" "$path" ;;
   esac
-done < <(git ls-files --cached --others --exclude-standard -- '*.py') >"$python_file_list"
+done < <(git ls-files -t --cached --others --deleted --exclude-standard -- '*.py') >"$python_file_list"
 
 if [[ ! -s "$python_file_list" ]]; then
   printf '%s\n' 'no Python files outside excluded directories'
@@ -40,11 +44,14 @@ runner_python="${runner%/*}/python"
 "$runner_python" -c '
 import ast
 import hashlib
+import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
+import tokenize
 from pathlib import Path
 
 import vulture as vulture_package
@@ -53,20 +60,40 @@ from vulture.config import InputError, make_config
 from vulture.core import Item, Vulture, _is_test_file
 from vulture.utils import ExitCode
 
+root = Path.cwd().resolve()
+with open(sys.argv[1], encoding="utf-8") as file_list:
+    entries = [line.rstrip("\n").split(" ", 1) for line in file_list]
+deleted = {path for tag, path in entries if tag == "R"}
+absent = {path for tag, path in entries if tag == "S" and not Path(path).exists()}
+# Regular files only: the target of a left-out symlink is analyzed under its own path.
+index_blobs = {}
+if absent:
+    index = subprocess.run(
+        ["git", "ls-files", "--stage", "--", "*.py", "*cookiecutter.json"],
+        stdout=subprocess.PIPE, check=True, encoding="utf-8",
+    ).stdout
+    for entry in index.splitlines():
+        details, path = entry.split("\t", 1)
+        mode, blob, _ = details.split()
+        if mode.startswith("100"):
+            index_blobs[path] = blob
+
 def is_python_source(path):
     # A cookiecutter.json owns brace-path files as render inputs.
     source_path = Path(path)
     return not (
         ("{{" in path or "}}" in path)
-        and any((parent / "cookiecutter.json").is_file() for parent in source_path.parents)
+        and any(
+            (parent / "cookiecutter.json").is_file() or str(parent / "cookiecutter.json") in index_blobs
+            for parent in source_path.parents
+        )
     )
 
-with open(sys.argv[1], encoding="utf-8") as file_list:
-    paths = [
-        path
-        for line in file_list
-        if (path := line.rstrip("\n")) and is_python_source(path)
-    ]
+paths = [
+    path
+    for path in dict.fromkeys(path for _, path in entries)
+    if path not in deleted and (path not in absent or path in index_blobs) and is_python_source(path)
+]
 if not paths:
     raise SystemExit(4)
 try:
@@ -95,9 +122,34 @@ def parse_compatible_type_comments(*args, **kwargs):
         except SyntaxError:
             raise type_comment_error
 
+original_get_modules = vulture_utils.get_modules
+absent_modules = {root / path: index_blobs[path] for path in paths if path in absent}
+def get_modules(module_paths):
+    return original_get_modules(
+        [path for path in module_paths if root / path not in absent_modules]
+    ) + list(absent_modules)
+
+index_reader = None
+def read_index(path):
+    global index_reader
+    if index_reader is None:
+        index_reader = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    index_reader.stdin.write(absent_modules[path].encode() + b"\n")
+    index_reader.stdin.flush()
+    header = index_reader.stdout.readline().split()
+    if len(header) != 3:
+        raise SystemExit(f"Error: {path} could not be read from the Git index.")
+    source = io.BytesIO(index_reader.stdout.read(int(header[2]) + 1)[:-1])
+    try:
+        encoding, _ = tokenize.detect_encoding(source.readline)
+        source.seek(0)
+        return io.TextIOWrapper(source, encoding).read()
+    except (SyntaxError, UnicodeDecodeError) as error:
+        raise vulture_utils.VultureInputException from error
+
 original_read_file = vulture_utils.read_file
 def read_python_or_hex_cell(path):
-    source = original_read_file(path)
+    source = read_index(path) if path in absent_modules else original_read_file(path)
     lines = source.splitlines(keepends=True)
     if "Python cell template" not in "".join(lines[:30]):
         return source
@@ -122,7 +174,6 @@ collections = (
 )
 cache = None
 pending = []
-root = Path.cwd().resolve()
 fingerprint = hashlib.sha256(
     Path(sys.argv[2]).read_bytes()
     + json.dumps([
@@ -219,6 +270,7 @@ if cache is not None:
     vulture.scan = cached_scan
 
 ast.parse = parse_compatible_type_comments
+vulture_utils.get_modules = get_modules
 vulture_utils.read_file = read_python_or_hex_cell
 try:
     vulture.scavenge(config["paths"], exclude=config["exclude"])
@@ -226,7 +278,10 @@ finally:
     flush_cache()
     if cache is not None:
         cache.close()
+    if index_reader is not None:
+        index_reader.communicate()
     ast.parse = original_parse
+    vulture_utils.get_modules = original_get_modules
     vulture_utils.read_file = original_read_file
 scan_status = vulture.exit_code
 report_status = vulture.report(

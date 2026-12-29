@@ -70,7 +70,7 @@ Normal reviews exit `0` when applicable checks complete, even with findings; exi
 | Check | Tool | Scope | What it catches |
 |---|---|---|---|
 | `python-bugs` | Ruff `0.14.2` prepared by `gg setup` | `*.py`, `*.pyi` | Undefined names, undefined exports, and source I/O errors using an isolated bug-only rule set |
-| `dead-code` | Vulture prepared by `gg setup` | `*.py` | Likely unused Python code; scans tracked and non-ignored untracked Python in one analysis context, excludes cookiecutter-owned path templates, preserves ordinary Python around declared cell magics, then reports only selected files |
+| `dead-code` | Vulture prepared by `gg setup` | `*.py` | Likely unused Python code; scans tracked and non-ignored untracked Python in one analysis context, including files a sparse checkout leaves out, excludes cookiecutter-owned path templates, preserves ordinary Python around declared cell magics, then reports only selected files |
 | `complexity` | Radon prepared by `gg setup` | `*.py` | Complexity regressions in changed functions relative to the base |
 | `architecture` | import-linter prepared by `gg setup` | `*.py` | Violated import contracts, only when the repository already provides contracts |
 | `js-health` | Prepared Fallow `2.79.0` | `*.ts`, `*.tsx`, `*.js`, `*.jsx`, `*.mjs`, `*.cjs` | Base-relative findings for branches; complete nearest-workspace or Git-root analysis filtered to selected files for every mode |

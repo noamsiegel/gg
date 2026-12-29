@@ -1145,6 +1145,48 @@ Vulture.scan = traced_scan
     expect(result.stderr).not.toContain('Argument list too long');
   }, 30000);
 
+  test('dead-code sees the whole program in a sparse checkout', () => {
+    const repo = newRepo();
+    write(repo, 'apps/a/selected.py', 'def called_from_b():\n    return 1\n\ndef called_from_template():\n    return 2\n\ndef unused():\n    return 3\n');
+    write(repo, 'apps/b/caller.py', Buffer.from('# coding: latin-1\nfrom selected import called_from_b\nprint(called_from_b(), "\xe9")\ndef unrelated_unused():\n    return 4\n', 'latin1'));
+    write(repo, 'apps/b/cookiecutter.json', '{"project":"fixture"}\n');
+    write(repo, 'apps/b/{{ project }}/module.py', 'from {{ module }} import app\n');
+    symlinkSync('../b/caller.py', join(repo, 'apps/b/link.py'));
+    commit(repo);
+    const full = directCheck(repo, 'dead-code', 'apps/a/selected.py');
+    expect(full.status, combined(full)).toBe(0);
+    expect(full.stdout).toContain("unused function 'unused'");
+    expect(full.stdout).toContain('called_from_template');
+    expect(full.stdout).not.toContain('called_from_b');
+
+    expect(git(repo, 'sparse-checkout', 'set', 'apps/a').status).toBe(0);
+    expect(existsSync(join(repo, 'apps/b'))).toBe(false);
+    const sparse = directCheck(repo, 'dead-code', 'apps/a/selected.py');
+    expect(sparse.status, combined(sparse)).toBe(0);
+    expect(sparse.stdout).toBe(full.stdout);
+    expect(existsSync(join(repo, 'apps/b'))).toBe(false);
+
+    // Broken code outside the checkout still makes the analysis incomplete.
+    expect(git(repo, 'sparse-checkout', 'disable').status).toBe(0);
+    write(repo, 'apps/b/broken.py', 'def broken(:\n');
+    commit(repo, 'broken');
+    expect(git(repo, 'sparse-checkout', 'set', 'apps/a').status).toBe(0);
+    const broken = directCheck(repo, 'dead-code', 'apps/a/selected.py');
+    expect(broken.status).toBe(3);
+    expect(broken.stderr).toContain('apps/b/broken.py');
+  }, 15000);
+
+  test('dead-code ignores a tracked file deleted from the working tree', () => {
+    const repo = newRepo();
+    write(repo, 'selected.py', 'def once_live():\n    return 1\n');
+    write(repo, 'caller.py', 'from selected import once_live\nprint(once_live())\n');
+    commit(repo);
+    rmSync(join(repo, 'caller.py'));
+    const result = directCheck(repo, 'dead-code', 'selected.py');
+    expect(result.status, combined(result)).toBe(0);
+    expect(result.stdout).toContain('once_live');
+  });
+
   test('dead-code preserves invalid-input failure when other files contain findings', () => {
     const repo = newRepo();
     write(repo, 'ordinary/{{ typo }}/invalid.py', 'from {{ module }} import value\n');
